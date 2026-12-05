@@ -32,7 +32,7 @@ pub use types::{
     SlotInfoType, SwControlFlags,
 };
 
-use self::types::{ALL_CLUSTERS, ALL_EFFECTS, GetOrSet, be16};
+use self::types::{ALL_CLUSTERS, ALL_EFFECTS, GetOrSet, MANAGE_SW_CONTROL, be16};
 use crate::{
     feature::{EventSource, FeatureEndpoint},
     protocol::v20::{self, Hidpp20Error},
@@ -254,7 +254,7 @@ impl RgbEffectsFeature {
     pub async fn get_sw_control(&self) -> Result<RgbSwControl, Hidpp20Error> {
         let payload = self
             .endpoint
-            .call(5, [GetOrSet::Get.into(), 0, 0])
+            .call(MANAGE_SW_CONTROL, [GetOrSet::Get.into(), 0, 0])
             .await?
             .extend_payload();
         Ok(RgbSwControl {
@@ -275,7 +275,10 @@ impl RgbEffectsFeature {
         events: EventsNotificationFlags,
     ) -> Result<(), Hidpp20Error> {
         self.endpoint
-            .call_echoed_write_through(5, [GetOrSet::Set.into(), control.bits(), events.bits()])
+            .call_echoed_write_through(
+                MANAGE_SW_CONTROL,
+                [GetOrSet::Set.into(), control.bits(), events.bits()],
+            )
             .await?;
         Ok(())
     }

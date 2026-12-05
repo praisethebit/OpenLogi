@@ -1718,9 +1718,10 @@ async fn write_native_wheel_mode(
 /// [`openlogi_hid::set_keyboard_color_on`]. A registry miss and write
 /// failures are logged, not surfaced.
 pub fn set_lighting_in_background(op: DeviceOp, lighting: &Lighting) {
+    let route = op.route.clone();
     match op.lighting(lighting) {
         Ok(job) => job.detach(),
-        Err(error) => warn!(?error, "could not start background lighting"),
+        Err(error) => warn!(%route, ?error, "could not start background lighting"),
     }
 }
 

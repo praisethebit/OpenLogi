@@ -45,3 +45,5 @@ openlogi-fixture = { workspace = true, features = ["fs"] }
 openlogi-device-registry = { workspace = true }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["test-util"] }
+# Captures the log lines of a lighting write at the agent's default level.
+tracing-subscriber = { workspace = true }

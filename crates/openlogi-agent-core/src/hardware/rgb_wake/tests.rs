@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use openlogi_core::color::Rgb;
@@ -32,6 +32,8 @@ struct Keyboard {
     access: DeviceAccess,
     handle: ScriptedRawHidHandle,
     reports: mpsc::UnboundedSender<Vec<u8>>,
+    /// The reports written before the wake listener started: the first paint.
+    painted: usize,
     _io: DeviceIoSignal,
 }
 
@@ -90,13 +92,14 @@ async fn keyboard(name: &str) -> Keyboard {
         .wait()
         .await
         .unwrap();
-    let keyboard = Keyboard {
+    let mut keyboard = Keyboard {
         node,
         route,
         shared,
         access,
         handle,
         reports,
+        painted: 0,
         _io: io,
     };
     // The write opened `0x8071` once; the listener opens it a second time.
@@ -104,6 +107,7 @@ async fn keyboard(name: &str) -> Keyboard {
         until(|| keyboard.engine_opens() >= 2).await,
         "the wake listener starts"
     );
+    keyboard.painted = keyboard.handle.written_reports().len();
     keyboard
 }
 
@@ -116,24 +120,23 @@ impl Keyboard {
             .count()
     }
 
+    /// The reports written since the first paint.
+    fn later_reports(&self) -> Vec<Vec<u8>> {
+        self.handle.written_reports().split_off(self.painted)
+    }
+
+    /// The full-power writes since the first paint. A wake sends one, and
+    /// so does the claim of each paint.
     fn full_power_writes(&self) -> usize {
-        self.handle
-            .written_reports()
+        self.later_reports()
             .iter()
             .filter(|r| r[2] == RGB && r[3] >> 4 == 8 && r[4..6] == [1, 1])
             .count()
     }
 
-    /// The Static effects written after the first full-power write.
+    /// The Static effects written since the first paint.
     fn repaints(&self) -> usize {
-        let reports = self.handle.written_reports();
-        let Some(wake) = reports
-            .iter()
-            .position(|r| r[2] == RGB && r[3] >> 4 == 8 && r[4..6] == [1, 1])
-        else {
-            return 0;
-        };
-        reports[wake..]
+        self.later_reports()
             .iter()
             .filter(|r| r[2] == RGB && r[3] >> 4 == 1 && r[6..9] == COLOR)
             .count()
@@ -192,8 +195,106 @@ async fn a_wake_paints_the_configured_lighting_again_once() {
         .await
         .expect("the repaint finishes");
     tokio::time::sleep(QUIET).await;
-    assert_eq!(keyboard.full_power_writes(), 1);
+    assert_eq!(keyboard.full_power_writes(), 2, "the wake and the repaint");
     assert_eq!(keyboard.repaints(), 1, "one Static effect per cluster");
+}
+
+#[tokio::test]
+async fn another_program_taking_the_lighting_back_gets_a_repaint() {
+    let keyboard = keyboard("rgb-wake-taken").await;
+    // The echo of the Logitech LampArray service's write (software id 0xf):
+    // the clusters go back to the firmware, power-mode control stays.
+    let mut report = vec![0; 20];
+    report[..7].copy_from_slice(&[0x11, SLOT, RGB, 0x5f, 1, 0x02, 0x06]);
+    keyboard.reports.send(report).unwrap();
+    assert!(
+        until(|| keyboard.repaints() > 0).await,
+        "the agent paints the keyboard again"
+    );
+    tokio::time::timeout(Duration::from_secs(2), SESSION.settled())
+        .await
+        .expect("the repaint finishes");
+    assert_eq!(keyboard.repaints(), 1, "one Static effect per cluster");
+    assert_eq!(keyboard.full_power_writes(), 1, "the claim of the repaint");
+}
+
+/// Log lines at the default level of the agent, from every test of this
+/// binary: the lighting worker logs on a thread of its own.
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct LogCapture;
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOG.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The `WARN` lines that name `route`.
+fn warnings(route: &DeviceRoute) -> usize {
+    let route = route.to_string();
+    let log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|line| line.contains(" WARN ") && line.contains(&route))
+        .count()
+}
+
+#[tokio::test]
+async fn a_failed_start_paint_logs_one_warning_at_the_default_level() {
+    // Another test may have installed it already.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            openlogi_core::env::LOG_DEFAULT,
+        ))
+        .with_ansi(false)
+        .with_writer(|| LogCapture)
+        .try_init();
+    let registry = ChannelRegistry::default();
+    let route = DeviceRoute::Unifying {
+        receiver_uid: "rgb-start-failure".into(),
+        slot: SLOT,
+    };
+    // The keyboard refuses the Static effect, so the paint fails after its claim.
+    let (_shared, _handle, _reports) = publish_scripted_channel_with_reports(
+        &registry,
+        "rgb-start-failure-node",
+        route.clone(),
+        |request| {
+            if request[2] == RGB && request[3] >> 4 == 1 {
+                return Some(vec![0x10, request[1], 0xff, request[2], request[3], 5, 0]);
+            }
+            respond(request)
+        },
+    )
+    .await;
+    let (_io, device_io) = openlogi_hid::device_io_channel();
+    let access = DeviceAccess {
+        channel: Arc::new(RwLock::new(None)),
+        registry,
+        receiver_access: ReceiverAccess::default(),
+        device_io,
+        transport_turns: TransportTurns::default(),
+    };
+    let lighting = Lighting {
+        enabled: true,
+        color: Rgb::new(COLOR[0], COLOR[1], COLOR[2]),
+        brightness: 100,
+    };
+    crate::hardware::set_lighting_in_background(access.op(&route), &lighting);
+    assert!(
+        until(|| warnings(&route) > 0).await,
+        "the failed paint logs a warning"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(warnings(&route), 1);
 }
 
 #[tokio::test]
@@ -254,5 +355,13 @@ async fn a_short_unpublish_keeps_the_wake_listener() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     republish_scripted_channel(&keyboard.access.registry, &keyboard.node, &keyboard.shared);
     keyboard.wake().await;
-    assert_eq!(keyboard.full_power_writes(), 2);
+    assert!(
+        until(|| keyboard.repaints() == 2).await,
+        "the second wake paints again"
+    );
+    assert_eq!(
+        keyboard.full_power_writes(),
+        4,
+        "two wakes and their repaints"
+    );
 }

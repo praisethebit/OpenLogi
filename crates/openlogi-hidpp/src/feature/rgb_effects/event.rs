@@ -6,11 +6,17 @@
 //! as a hint to re-read the non-volatile configuration with
 //! [`get_nv_config`](super::RgbEffectsFeature::get_nv_config) (function
 //! `3`). Events `4` and above are dropped.
+//!
+//! Of the responses to other clients' requests, only the echo of a
+//! `manageSwControl` write is kept, as
+//! [`RgbEffectsEvent::SwControlSetElsewhere`].
 
 use super::types::{
-    ActivityEventType, CLUSTER_EFFECT_PARAM_COUNT, PowerModeTarget, RgbPersistence, be16,
+    ActivityEventType, CLUSTER_EFFECT_PARAM_COUNT, EventsNotificationFlags, GetOrSet,
+    MANAGE_SW_CONTROL, PowerModeTarget, RgbPersistence, RgbSwControl, SwControlFlags, be16,
 };
 use crate::feature::DecodeEvent;
+use crate::protocol::v20;
 
 /// Bit offset of the power-mode target in the cluster-effect flags byte.
 const POWER_TARGET_SHIFT: u8 = 2;
@@ -67,6 +73,15 @@ pub enum RgbEffectsEvent {
         /// 16 bytes, so trailing zeroes need not come from the device.
         payload: [u8; 16],
     },
+    /// Another HID++ client wrote the software-control and event flags: the
+    /// device's echo of its `manageSwControl` write (function `5`).
+    ///
+    /// Not a device event. Every HID++ client of a node sees the responses to
+    /// the others' requests, so this is how a holder of software control
+    /// learns that another program, such as the Logitech LampArray service
+    /// behind Windows Dynamic Lighting, gave the clusters back to the
+    /// firmware.
+    SwControlSetElsewhere(RgbSwControl),
 }
 
 /// Decodes an unsolicited `0x8071` event payload by its sub-id. Sub-ids `4`
@@ -105,5 +120,19 @@ pub(super) fn decode_event(sub_id: u8, payload: &[u8; 16]) -> Option<RgbEffectsE
 impl DecodeEvent for RgbEffectsEvent {
     fn decode(sub_id: u8, payload: &[u8; 16]) -> Option<Self> {
         decode_event(sub_id, payload)
+    }
+
+    /// Decodes another client's `manageSwControl` write. A read and every
+    /// other function are dropped: they change nothing on the device.
+    fn decode_foreign_response(response: &v20::Message) -> Option<Self> {
+        let payload = response.extend_payload();
+        (response.header().function_id.to_lo() == MANAGE_SW_CONTROL
+            && payload[0] == u8::from(GetOrSet::Set))
+        .then(|| {
+            Self::SwControlSetElsewhere(RgbSwControl {
+                control: SwControlFlags::from_bits_retain(payload[1]),
+                events: EventsNotificationFlags::from_bits_retain(payload[2]),
+            })
+        })
     }
 }

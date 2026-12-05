@@ -8,7 +8,7 @@ use hidpp::channel::{ChannelError, HidppChannel};
 use hidpp::device::Device;
 use hidpp::feature::rgb_effects::{
     CLUSTER_EFFECT_PARAM_COUNT, EventsNotificationFlags, PowerModeTarget, RgbEffectsFeature,
-    RgbPersistence, SwControlFlags,
+    RgbPersistence, RgbPowerMode, SwControlFlags,
 };
 use hidpp::protocol::v20::Hidpp20Error;
 use openlogi_core::color::Rgb;
@@ -227,6 +227,7 @@ impl RgbEngine {
                 .set_sw_control(claim, events)
                 .await
                 .map_err(classify)?;
+            full_power(feature).await;
             body(fresh).await?;
             scope.check()
         }
@@ -260,6 +261,17 @@ impl RgbEngine {
             events: previous.events,
             device: self.unit,
         })
+    }
+}
+
+/// Put the effect engine at full power under a claim. With power-mode control
+/// held, the firmware leaves the power mode where the last host put it, and
+/// another program can leave it below full power: a paint there does not
+/// show. A device that refuses or does not answer the request still gets the
+/// paint, which fails by itself if the device is gone.
+async fn full_power(feature: &RgbEffectsFeature) {
+    if let Err(error) = feature.set_power_mode(RgbPowerMode::FullRgb).await {
+        debug!(?error, "no full RGB power before the paint");
     }
 }
 

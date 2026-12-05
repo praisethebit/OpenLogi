@@ -1,9 +1,10 @@
 //! Wake the `0x8071` lighting of a device the agent holds, on the first key
 //! press after the firmware dimmed it for inactivity, and paint it again.
+//! Paint it again too when another program gives it back to the firmware.
 
 use openlogi_core::config::Lighting;
 use openlogi_hid::lighting::LightingJob;
-use openlogi_hid::write::{RgbWakeListener, wake_rgb};
+use openlogi_hid::write::{RgbWake, RgbWakeListener, wake_rgb};
 use openlogi_hid::{ChannelRegistry, DeviceRoute, HidppOperation, SharedChannel};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -68,16 +69,25 @@ async fn listen(
     loop {
         tokio::select! {
             wake = listener.next_wake() => {
-                if wake.is_none() {
+                let Some(wake) = wake else {
                     debug!(%route, "0x8071 user-activity events stopped");
                     break;
-                }
+                };
                 // The select can take an event that came with the end of the lease.
                 if painted.has_changed().is_err() {
                     break;
                 }
-                info!(%route, "user activity after idle: waking the lighting");
-                if wake_up(&route, &channel, &access).await {
+                let powered = match wake {
+                    RgbWake::AfterIdle => {
+                        info!(%route, "user activity after idle: waking the lighting");
+                        wake_up(&route, &channel, &access).await
+                    }
+                    RgbWake::ControlTaken => {
+                        info!(%route, "another program took the lighting back: painting it again");
+                        true
+                    }
+                };
+                if powered {
                     // The repaint replaces this paint, so no borrow may live across it.
                     let lighting = painted.borrow_and_update().clone();
                     if let Some(lighting) = lighting {

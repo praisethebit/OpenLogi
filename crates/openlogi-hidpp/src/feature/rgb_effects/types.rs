@@ -14,6 +14,9 @@ pub const ALL_CLUSTERS: u8 = 0xff;
 /// `0xFF` effect index — queries the cluster or device level in `getInfo`.
 pub const ALL_EFFECTS: u8 = 0xff;
 
+/// Function id of `manageSwControl`, which reads and writes [`RgbSwControl`].
+pub(super) const MANAGE_SW_CONTROL: u8 = 5;
+
 /// Reads a big-endian `u16` at `offset` of a payload.
 pub(super) fn be16(payload: &[u8; 16], offset: usize) -> u16 {
     u16::from_be_bytes([payload[offset], payload[offset + 1]])

@@ -81,6 +81,53 @@ async fn activity_without_idle_gives_no_wake() {
     assert_eq!(wake_writes(listener(vec![ACTIVE])).await, 0);
 }
 
+/// The device's echo of a `manageSwControl` request of another client, with
+/// software id `0xf` as the Logitech LampArray service sends: `set` is `1`
+/// for a write, `0` for a read.
+fn foreign_sw_control(set: u8, control: u8) -> Vec<u8> {
+    let mut report = vec![0; 20];
+    report[..7].copy_from_slice(&[0x11, SLOT, RGB, 0x5f, set, control, 0x06]);
+    report
+}
+
+fn activity(active: u8) -> Vec<u8> {
+    let mut report = vec![0; 20];
+    report[..5].copy_from_slice(&[0x11, SLOT, RGB, 0x10, active]);
+    report
+}
+
+#[tokio::test]
+async fn another_client_taking_the_clusters_back_asks_for_a_paint() {
+    let (shared, _handle, reports) = keyboard().await;
+    let mut listener = RgbWakeListener::open(&shared, || true).await.unwrap();
+    // A read and a claim change nothing; a release while active does.
+    for report in [
+        foreign_sw_control(0, 0x02),
+        foreign_sw_control(1, 0x03),
+        foreign_sw_control(1, 0x02),
+    ] {
+        reports.send(report).unwrap();
+    }
+    let wake = tokio::time::timeout(Duration::from_secs(5), listener.next_wake())
+        .await
+        .expect("a release while active gives a wake");
+    assert_eq!(wake, Some(RgbWake::ControlTaken));
+}
+
+#[tokio::test]
+async fn a_release_while_idle_waits_for_the_wake_after_idle() {
+    let (shared, _handle, reports) = keyboard().await;
+    let mut listener = RgbWakeListener::open(&shared, || true).await.unwrap();
+    // Painting while idle would light a keyboard nobody uses.
+    for report in [activity(0), foreign_sw_control(1, 0x02), activity(1)] {
+        reports.send(report).unwrap();
+    }
+    let wake = tokio::time::timeout(Duration::from_secs(5), listener.next_wake())
+        .await
+        .expect("the key press after idle gives a wake");
+    assert_eq!(wake, Some(RgbWake::AfterIdle));
+}
+
 #[tokio::test]
 async fn the_listener_hears_the_activity_events_of_the_device() {
     let (shared, _handle, reports) = keyboard().await;

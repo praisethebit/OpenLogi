@@ -393,6 +393,52 @@ async fn rgb_claim_takes_power_modes_and_both_activity_events() {
     }
 }
 
+fn is_full_power(request: &[u8]) -> bool {
+    request[2] == 8 && request[3] >> 4 == 8 && request[4..6] == [1, 1]
+}
+
+#[tokio::test]
+async fn rgb_claim_sends_full_power_before_it_paints() {
+    // Another program can leave the power mode below full power, such as the
+    // Logitech LampArray service: a paint there leaves the keys dark.
+    type Respond = fn(&[u8]) -> Option<Vec<u8>>;
+    let responders: [Respond; 2] = [response, |r| held(response)(r)];
+    for respond in responders {
+        let (shared, handle) = device(respond).await;
+        write().apply_on(&shared, || false, || true).await.unwrap();
+        let reports = handle.written_reports();
+        let claim = reports.iter().position(|r| is_control(r, CLAIM)).unwrap();
+        let power: Vec<_> = reports
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| is_full_power(r))
+            .map(|(i, _)| i)
+            .collect();
+        let first_effect = reports.iter().position(|r| is_effect(r)).unwrap();
+        assert_eq!(power.len(), 1, "one full-power write");
+        assert!(
+            claim < power[0] && power[0] < first_effect,
+            "claim, power, paint"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rgb_claim_keeps_the_paint_when_the_device_refuses_full_power() {
+    let (shared, handle) = device(|request| {
+        if is_full_power(request) {
+            return Some(feature_error(request, 5));
+        }
+        response(request)
+    })
+    .await;
+    let lease = write().apply_on(&shared, || false, || true).await.unwrap();
+    assert_eq!(lease, Some(self::lease(PREVIOUS[1], Some(UNIT))));
+    let reports = handle.written_reports();
+    assert_eq!(control_writes(&reports), [CLAIM.as_slice()], "no rollback");
+    assert_eq!(reports.iter().filter(|r| is_effect(r)).count(), 2);
+}
+
 #[tokio::test]
 async fn rgb_failure_after_the_claim_restores_a_stale_power_mode_claim() {
     let respond = reporting(partial(false), 0x02, 0x06);
@@ -639,6 +685,7 @@ fn response(request: &[u8]) -> Option<Vec<u8>> {
         }
         // setRgbClusterEffect returns no payload (v4 spec, p. 18).
         (8, 1) => {}
+        (8, 8) => reply[4..7].copy_from_slice(&request[4..7]),
         (7, 0) => {
             if request[5] == 0 {
                 reply[6] = 0b0001_0010;
